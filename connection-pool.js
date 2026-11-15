@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const knex = require('knex');
 const { sundayOnePmEasternRevealAt } = require('./reveal-schedule');
+const { PickValidationError, validatePickTwoPick } = require('./pick-validation');
 
 const HOUR = 3600;
 const MINUTE = 60;
@@ -727,39 +728,37 @@ class PGDB {
   }
 
   async submitPicks(userID, leagueID, teamIDs, week) {
-    let responseRows = [];
-    const knex = this.knex;
+    const responseRows = await this.knex.transaction(async trx => {
+      // Lock a stable row even for a first-ever pick. Serialize all weeks for
+      // this member so simultaneous submissions cannot reuse a team or bye.
+      const membership = await trx('memberships')
+        .select('id')
+        .where({ user_id: userID, league_id: leagueID, revoked_at: null })
+        .orderBy('id')
+        .forUpdate()
+        .first();
+      if (!membership) throw new PickValidationError('User is not an active member of this league.');
 
-    // DB transaction
-    await knex.transaction(async function(trx) {
-      // First, invalidate any previous picks
-      // for the current week
-      await knex('picks')
-        .where({
-          'invalidated_at': null,
-          'week': week,
-          'user_id': userID,
-          'league_id': leagueID
-        })
-        .update({
-          'invalidated_at': trx.raw('CURRENT_TIMESTAMP')
-        })
-        .transacting(trx);
-
-      // Then, insert the new picks
-      for (const teamID of teamIDs) {
-        const result =  await knex('picks')
-          .insert({
-            'league_id': leagueID,
-            'user_id': userID,
-            'team_id': teamID,
-            'week': week
-          })
-          .transacting(trx)
-          .returning('*');
-        responseRows.push(result[0]);
+      const league = await trx('fantasy_leagues').where({ id: leagueID }).first();
+      if (!league || league.game_mode !== 'PICK_TWO') {
+        throw new PickValidationError('League does not support Pick Two submissions.');
       }
-    })
+      // Bypass the cache and read after acquiring the lock. A waiting request
+      // must see the preceding transaction's committed picks before validating.
+      const [teams, games, picks] = await Promise.all([
+        trx('teams').select('*'),
+        trx('sports_games').select('*').where({ season: process.env.CURRENT_SEASON ?? league.season, week }),
+        trx('picks').select('*').where({ user_id: userID, league_id: leagueID, invalidated_at: null })
+      ]);
+      validatePickTwoPick({ teamIDs, week }, { teams, games, picks });
+
+      await trx('picks')
+        .where({ user_id: userID, league_id: leagueID, week, invalidated_at: null })
+        .update({ invalidated_at: trx.raw('CURRENT_TIMESTAMP') });
+      return trx('picks')
+        .insert(teamIDs.map(teamID => ({ league_id: leagueID, user_id: userID, team_id: teamID, week })))
+        .returning('*');
+    });
 
     await this.invalidatePickCache(responseRows);
     return responseRows;

@@ -2,14 +2,12 @@ const emailValidator = require('email-validator');
 const { assertDirective } = require('graphql');
 const messageResolvers = require('./messages');
 const { startAchievementEvaluationJob } = require('./render-one-off-jobs');
+const { PickValidationError } = require('./pick-validation');
 
 const PG_UNIQUE_VIOLATION = '23505';
 const GQL_UNKNOWN_ERROR = 'ERR_UNKNOWN'
 const GQL_UNIQUE_VIOLATION = 'ERR_DUPLICATE';
 const GQL_INVALID_INPUT = 'ERR_INVALID_INPUT'
-const BYE = '-1';
-const BYE_LIMIT = 4;
-const FINAL_WEEK = 18;
 
 const resolvers = {
   Query: {
@@ -152,29 +150,18 @@ const resolvers = {
       }
     },
     async submitPick(parent, { request }, context, info) {
-      const dataSources = context.dataSources;
-      const validPick = await validatePick(request, dataSources.pg, context);
-      if (validPick) {
-        const picks = await registerPick(request, dataSources.pg);
-        if (!picks) {
-          return {
-            pick: null,
-            errors: [{
-              code: GQL_UNKNOWN_ERROR,
-              message: 'Storing the pick failed. Please retry.'
-            }]
-          };
-        } else { // Success!
-          return {
-            pick: picks
-          };
-        }
-      } else {
+      try {
+        const { userID, leagueID, teamIDs, week } = request;
+        const rows = await context.dataSources.pg.submitPicks(userID, leagueID, teamIDs, week);
+        return { pick: rows.map(pickFromRow) };
+      } catch (err) {
+        const invalidPick = err instanceof PickValidationError;
+        if (!invalidPick) console.log(err.stack);
         return {
           pick: null,
           errors: [{
-            code: GQL_INVALID_INPUT,
-            message: context.errorMessage
+            code: invalidPick ? GQL_INVALID_INPUT : GQL_UNKNOWN_ERROR,
+            message: invalidPick ? err.message : 'Storing the pick failed. Please retry.'
           }]
         };
       }
@@ -370,180 +357,6 @@ function favoriteTeamError(message) {
     favoriteTeam: null,
     errors: [{ code: GQL_INVALID_INPUT, message }]
   };
-}
-
-async function registerPick(pickRequest, pg) {
-  const { leagueID } = pickRequest;
-
-  try {
-    const result = await pg.getLeagueById(leagueID);
-    if (!result) {
-      // Fantasy league not found
-      return false;
-    } else if (result.game_mode === 'PICK_TWO') {
-      return registerPickTwoPick(pickRequest, pg);
-    } else {
-
-      // Unrecognized game mode
-      return false;
-    }
-  } catch (err) {
-    console.log(err.stack);
-    return false;
-  }
-}
-
-async function registerPickTwoPick(pickRequest, pg) {
-  const { userID, leagueID, teamIDs, week } = pickRequest;
-
-  try {
-    const result = await pg.submitPicks(userID, leagueID, teamIDs, week);
-    return result.map(function(row) {
-      return pickFromRow(row);
-    });
-  } catch (err) {
-    console.log(err.stack);
-  }
-}
-
-async function validatePick(pickRequest, pg, context) {
-  const { leagueID } = pickRequest;
-
-  try {
-    const result = await pg.getLeagueById(leagueID);
-    if (!result) {
-      return false;
-    } else if (result.game_mode === 'PICK_TWO') {
-      return await validatePickTwoPick(pickRequest, pg, context);
-    } else {
-      return false;
-    }
-  } catch (err) {
-    console.log(err.stack);
-    return false;
-  }
-}
-
-async function validatePickTwoPick(pickRequest, pg, context) {
-  const { userID, leagueID, teamIDs, week } = pickRequest;
-
-  // Need exactly two teams
-  if (teamIDs.length !== 2) {
-    context.errorMessage = 'Must select exactly two teams';
-    return false;
-  }
-
-  // Can't double-pick a team (unless BYE)
-  if (teamIDs[0] === teamIDs[1] && teamIDs[0] !== BYE) {
-    context.errorMessage = 'Must select two different teams (unless BYE)';
-    return false;
-  }
-
-  // Can't pick BYE plus an actual team
-  if (teamIDs[0] !== teamIDs[1] && teamIDs.includes(BYE)) {
-    context.errorMessage = "Can't select one team and BYE";
-    return false;
-  }
-
-  // Get all games for this week
-  const weekGames = await pg.getSportsGamesForWeek(process.env.CURRENT_SEASON, week);
-  const allTeams = await pg.getTeams();
-
-  // Make sure both picked teams have games this week
-  let pickedGames = [];
-  for (const teamID of teamIDs) {
-    if (teamID === BYE) break;
-    const currentTeam = allTeams.find(team => team.id === parseInt(teamID));
-    const hasGame = weekGames.find(game => (game.away_team_short_name === currentTeam.short_name || game.home_team_short_name === currentTeam.short_name));
-    if (hasGame) {
-      pickedGames.push(hasGame);
-    } else {
-      context.errorMessage = `Team ${currentTeam.short_name} does not appear to have a game during the selected week! If this is incorrect, please email commissioner to make your pick.`
-      return false;
-    }
-  }
-
-  // Make sure the teams aren't playing each other (unless week 18)
-  if (pickedGames.length) {
-    if (pickedGames[0].id === pickedGames[1].id && week < FINAL_WEEK) {
-      context.errorMessage = `Can't select two teams playing each other (except in week ${FINAL_WEEK}).`
-      return false;
-    }
-  }
-
-  // Make sure neither game has already started
-  const now = new Date();
-  for (const game of pickedGames) {
-    const gameDate = new Date(game.start_time);
-    if (gameDate < now) {
-      context.errorMessage = 'At least one selected game appears to have already started! If this is incorrect, please email commissioner to make your pick.'
-      return false;
-    }
-  }
-
-  const pastPicks = await pg.getPicksForMember(userID, leagueID);
-
-  // Do not accept a resubmission that is identical to the player's active
-  // pick for this week. Compare as a set so the order of the two teams does
-  // not matter (and this also handles submitting BYE twice).
-  const thisWeekPicks = pastPicks.filter(pick => pick.week === week);
-  const submittedTeams = teamIDs.map(String).sort();
-  const existingTeams = thisWeekPicks.map(pick => String(pick.team_id)).sort();
-  if (existingTeams.length === submittedTeams.length &&
-      existingTeams.every((teamID, index) => teamID === submittedTeams[index])) {
-    context.errorMessage = 'The submitted pick matches your existing pick.';
-    return false;
-  }
-
-  // Check if any picked team has been picked before
-  let bye_count = 0;
-  for (const pick of pastPicks) {
-    if (teamIDs.includes(pick.team_id.toString()) && pick.week !== week) {
-      // Check if BYE limit is already reached
-      if (teamIDs.includes(BYE)){
-        bye_count += 1;
-        if (bye_count === BYE_LIMIT) {
-          context.errorMessage = 'You have already used all byes this season!'
-          return false;
-        }
-      } else {
-        // At least one of these teams has already been picked by this player
-        context.errorMessage = 'You have already picked at least one of these teams! If this is incorrect, please email commissioner to make your pick.'
-        return false;
-      }
-    }
-  }
-
-  // Check if this player previously picked a team
-  // this week that already started their game
-  if (thisWeekPicks) {
-    let pickedTeams = [];
-    for (const pick of thisWeekPicks) {
-      pickedTeams.push(allTeams.find(team => team.id === pick.team_id));
-    }
-
-    // Get the two games for the two teams from this
-    // player's previous submission
-    for (const pickedTeam of pickedTeams) {
-
-      // This player's previous pick was to take a bye
-      if (!pickedTeam) {
-        break;
-      }
-
-      const pickedGame = weekGames.find(game => (game.away_team_short_name === pickedTeam.short_name || game.home_team_short_name === pickedTeam.short_name));
-      if (pickedGame) {
-        const gameDate = new Date(pickedGame.start_time);
-        if (gameDate < now) {
-          context.errorMessage = 'At least one team from your PREVIOUS submission has already started their game. If this is incorrect, please email commissioner to make your pick.'
-          return false;
-        }
-      }
-    }
-  }
-
-  // Looks like a valid pick
-  return true;
 }
 
 function pickFromRow(row) {
