@@ -57,11 +57,7 @@ function buildLeagueAvailabilityReport(achievements, context) {
   const earnedInLeague = new Set(context.awards.filter(award => award.invalidated_at == null)
     .map(award => String(award.achievement_id)));
   const badges = achievements.map((achievement, index) => {
-    const players = reports.map(report => ({
-      userId: report.userId,
-      displayName: report.displayName,
-      ...report.badges[index]
-    }));
+    const players = reports.map(report => report.badges[index]);
     const count = status => players.filter(player => player.status === status).length;
     const availablePlayers = count('AVAILABLE');
     // An empty roster or a concluded league is not evidence of a badge lockout.
@@ -75,12 +71,7 @@ function buildLeagueAvailabilityReport(achievements, context) {
       availablePlayers,
       earnedPlayers: players.filter(player => player.earned).length,
       lockedOutPlayers: count('LOCKED_OUT'),
-      unavailableToEveryone: unavailable,
-      lockouts: players.filter(player => player.status === 'LOCKED_OUT').map(player => ({
-        userId: player.userId,
-        displayName: player.displayName,
-        reason: player.reason
-      }))
+      unavailableToEveryone: unavailable
     };
   });
   const unavailableBadges = badges.filter(badge => badge.unavailableToEveryone);

@@ -335,8 +335,8 @@ bun run achievements:availability -- --league-id 6 --all-players
 
 This runs the same checks for every active member using one read-only snapshot.
 It returns `unavailableBadges`: badges for which nobody has status `AVAILABLE`.
-Each entry includes the number of earned and locked-out players, individual
-lockout reasons, and `earnedInLeague` (whether any non-invalidated award exists,
+Each entry includes the number of earned and locked-out players and
+`earnedInLeague` (whether any non-invalidated award exists,
 including awards to members who have since been revoked).
 
 `unavailableToEveryone` counts those badges; `unearnedAndUnavailable` counts the

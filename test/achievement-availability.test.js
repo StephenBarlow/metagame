@@ -167,8 +167,7 @@ test('league reports separate unclaimed lockouts, earned badges, and available r
   const pirate = report.unavailableBadges.find(badge => badge.key === 'YARRR');
   assert.equal(pirate.earnedInLeague, false);
   assert.equal(pirate.lockedOutPlayers, 2);
-  assert.equal(pirate.lockouts[0].displayName, 'One');
-  assert.match(pirate.lockouts[0].reason, /No remaining legal pair/);
+  assert.ok(report.unavailableBadges.every(badge => !Object.hasOwn(badge, 'lockouts')));
   const blue = report.unavailableBadges.find(badge => badge.key === 'BLUE_COLLAR');
   assert.equal(blue.earnedPlayers, 1);
   assert.equal(blue.lockedOutPlayers, 1);
