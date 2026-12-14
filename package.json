@@ -9,6 +9,7 @@
   },
   "packageManager": "bun@1.3.9",
   "scripts": {
+    "picks:backfill": "bun jobs/backfill-missing-picks.js",
     "achievements:availability": "bun jobs/achievement-availability.js",
     "achievements:evaluate": "bun jobs/evaluate-achievements.js",
     "start": "bun index.js",
